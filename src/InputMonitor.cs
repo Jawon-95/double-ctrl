@@ -27,7 +27,7 @@ namespace DoubleCtrl
         private int _downTick, _upTick;
         private int _suppressUntil;
         private int _userActivity;
-        private int _keyPresses, _lastKeyTick = Environment.TickCount - 60000;
+        private int _keyPresses;
         private IntPtr _pollForeground;
         private bool _polling, _polledCtrl, _polledOther;
 
@@ -41,11 +41,6 @@ namespace DoubleCtrl
         public int KeyPresses
         {
             get { return Volatile.Read(ref _keyPresses); }
-        }
-
-        public int LastKeyTick
-        {
-            get { return Volatile.Read(ref _lastKeyTick); }
         }
 
         public void Start()
@@ -129,7 +124,6 @@ namespace DoubleCtrl
             if (!up)
             {
                 Interlocked.Increment(ref _userActivity);
-                Volatile.Write(ref _lastKeyTick, Environment.TickCount);
                 Interlocked.Increment(ref _keyPresses);
             }
             // Pause 键会带一个伪造的 Ctrl（E1 前缀），不算真实按键。

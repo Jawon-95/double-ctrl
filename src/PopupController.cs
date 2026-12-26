@@ -34,8 +34,6 @@ namespace DoubleCtrl
         private const double LanguageMenuWidth = 120;
         private const double CollapsedScale = 0.72;
         private const int TypingDelayMs = 450;
-        private const int ComposeDelayMs = 500; // 输入翻译要等用户停下来，太快会边打字边改原输入框
-        private const int ComposeStaleMs = 5000;
         private const int UiCheckTimeoutMs = 100;
         private const int InputReadyTimeoutMs = 300;
         private const int ComposeGapPx = 8;
@@ -74,8 +72,8 @@ namespace DoubleCtrl
         private readonly IntPtr _hwnd;
 
         private bool _pinned, _settingText, _hovering, _inputMode, _growUp, _closing;
-        private bool _syncing, _syncPending, _focusAway, _composing;
-        private int _composeTick, _composeMouseX;
+        private bool _writing, _focusAway, _composing;
+        private int _composeMouseX;
         private IosMenu _menu;
         private object _menuOwner, _lastMenuOwner;
         private int _menuClosedTick;
@@ -118,8 +116,7 @@ namespace DoubleCtrl
             _typingTimer.Tick += delegate
             {
                 _typingTimer.Stop();
-                if (_target != null) SyncCompose(true);
-                else QueryInput();
+                QueryInput();
             };
 
             _hoverTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(200) };
@@ -141,11 +138,7 @@ namespace DoubleCtrl
 
             _titleBar.MouseLeftButtonDown += delegate { DragWindow(); };
             Find<Button>("CloseButton").Click += delegate { Close(); };
-            _search.Click += delegate
-            {
-                if (_target != null) SyncCompose();
-                else QueryInput();
-            };
+            _search.Click += delegate { QueryInput(); };
             _pin.Click += delegate { SetPinned(!_pinned); };
             _clear.Click += delegate { Clear(); };
             _more.Click += delegate { ShowMoreMenu(); };
@@ -155,7 +148,7 @@ namespace DoubleCtrl
             TextCompositionManager.AddPreviewTextInputStartHandler(_input, (s, e) =>
                 SetComposing(true, "start [" + e.TextComposition.CompositionText + "]"));
             // 微软拼音等 TSF 输入法在 WPF 里更新拼写时 CompositionText 是空的，不能据此判断拼写已结束，
-            // 否则打第二个字母就当作拼完了，停顿一下就会被同步打断。拼写结束以 TextInput 为准。
+            // 拼写结束以 TextInput 为准。
             TextCompositionManager.AddPreviewTextInputUpdateHandler(_input, (s, e) => SetComposing(true, "update"));
             TextCompositionManager.AddPreviewTextInputHandler(_input, (s, e) => SetComposing(false, "text [" + e.Text + "]"));
             _input.LostKeyboardFocus += (s, e) =>
@@ -211,10 +204,12 @@ namespace DoubleCtrl
             _input.SelectAll();
         }
 
-        // 输入翻译：窗口贴着原输入框弹出并接管键盘，停顿后把译文写回原输入框。
+        // 输入翻译：窗口贴着原输入框弹出并接管键盘，只在按 Enter 时翻译并写回。
         // 标题栏和普通模式一样只在悬停时出现，语言、固定、关闭都复用。
         public void ShowCompose(InputTarget target)
         {
+            _typingTimer.Stop();
+            _queryId++;
             _target = target;
             _synced = "";
             _inputMode = false;
@@ -235,14 +230,10 @@ namespace DoubleCtrl
             _input.Focus();
         }
 
-        // 窗口里按双击 Ctrl：有选中文字就原地重新翻译，不改变窗口。输入翻译时立即写回。
+        // 双击 Ctrl 只在普通查词窗口里原地重新翻译。
         public void OnDoubleCtrlInside()
         {
-            if (_target != null)
-            {
-                SyncCompose();
-                return;
-            }
+            if (_target != null) return;
             var box = Keyboard.FocusedElement as TextBox;
             string text = box != null ? box.SelectedText.Trim() : "";
             if (text.Length > 0) Retranslate(text);
@@ -251,10 +242,8 @@ namespace DoubleCtrl
 
         public void Hide()
         {
-            // 还没停顿就点了别处：能直接写入的把最后一段补上，需要切焦点的不能再抢回前台。
-            bool pending = _typingTimer.IsEnabled;
             _typingTimer.Stop();
-            if (pending && _target != null && !_target.NeedsFocus) SyncCompose();
+            if (_target != null) _queryId++;
             if (_menuOwner != null) CloseMenu();
             if (!_window.IsVisible || _closing) return;
             _closing = true;
@@ -486,7 +475,9 @@ namespace DoubleCtrl
             _typingTimer.Stop();
             if (_target != null)
             {
-                _typingTimer.Start();
+                // 继续编辑即取消上次提交，不能把新草稿自动发出去。
+                _queryId++;
+                _details.Visibility = Visibility.Collapsed;
                 return;
             }
             if (_input.Text.Trim().Length == 0) ShowHint();
@@ -496,10 +487,14 @@ namespace DoubleCtrl
         private void OnInputKeyDown(object sender, KeyEventArgs e)
         {
             if (e.Key != Key.Enter) return;
-            if (_target != null && (Keyboard.Modifiers & ModifierKeys.Shift) != 0) return; // AcceptsReturn 会插入换行
+            // 拼音选词交给输入法，Shift+Enter 由 AcceptsReturn 插入换行。
+            if (_target != null && (_composing || Keyboard.Modifiers != ModifierKeys.None)) return;
             e.Handled = true;
             _typingTimer.Stop();
-            if (_target != null) SyncCompose();
+            if (_target != null)
+            {
+                if (!e.IsRepeat) SubmitCompose();
+            }
             else QueryInput();
         }
 
@@ -529,7 +524,7 @@ namespace DoubleCtrl
         {
             if (_target != null)
             {
-                _input.Clear(); // 走 TextChanged，停顿后把原输入框里的译文也删掉
+                _input.Clear();
                 _input.Focus();
                 return;
             }
@@ -564,6 +559,7 @@ namespace DoubleCtrl
 
         private async void QueryInput()
         {
+            if (_target != null) return;
             string text = _input.Text.Trim();
             if (text.Length == 0)
             {
@@ -602,8 +598,7 @@ namespace DoubleCtrl
             _input.MinHeight = ComposeMinInputHeight;
             _body.Margin = new Thickness(0);
             _inputRow.Margin = ComposeInputRowMargin;
-            _search.Visibility = Visibility.Collapsed; // 停顿后会自动翻译，不需要按钮
-            _typingTimer.Interval = TimeSpan.FromMilliseconds(ComposeDelayMs);
+            _search.Visibility = Visibility.Collapsed;
         }
 
         private void ExitCompose()
@@ -621,7 +616,6 @@ namespace DoubleCtrl
             _details.Visibility = Visibility.Visible;
             ShowHint();
             _search.Visibility = Visibility.Visible;
-            _typingTimer.Interval = TimeSpan.FromMilliseconds(TypingDelayMs);
         }
 
         // 放到原输入框上下空间多的一侧，只往远离它的方向长高；可用高度也只算这一侧，
@@ -660,31 +654,22 @@ namespace DoubleCtrl
         {
             if (composing != _composing) Log.Write("ime composing=" + composing + " " + reason);
             _composing = composing;
-            _composeTick = Environment.TickCount;
         }
 
-        // 万一输入法取消拼写时没发出结束事件，过一会儿也不再当作在拼写，免得永远不同步。
-        private bool IsComposing
+        // 等待译文时可能已关闭弹窗、修改草稿或开始下一段拼音。取消后只等下一次 Enter。
+        private bool SubmissionCancelled(int id, int keys)
         {
-            get { return _composing && Environment.TickCount - _composeTick < ComposeStaleMs; }
-        }
-
-        // 用户还在打字：正在拼写，或者自 keys 记下以后又按过键。停顿触发的同步还要求最近一段时间没按键，
-        // 拼音键不一定都会改动文字，只看文字变化会在拼写中途误以为停下了。
-        private bool UserBusy(int keys, bool waitForPause)
-        {
-            if (IsComposing || _monitor.KeyPresses != keys) return true;
-            return waitForPause && Environment.TickCount - _monitor.LastKeyTick < ComposeDelayMs;
+            return id != _queryId || _composing || _monitor.KeyPresses != keys || _closing || !_window.IsVisible;
         }
 
         // 在写入线程里调用。按 Background 优先级排到界面线程上，弹窗队列里已有的按键和输入法消息会先处理完，
-        // 读到的拼写状态才是最新的。界面线程卡住时不拦，照常写入。
-        private bool UserBusyOnUi(int keys)
+        // 读到的拼写状态才是最新的。无法确认时放弃本次粘贴。
+        private bool SubmissionCancelledOnUi(int id, int keys)
         {
-            var op = _window.Dispatcher.BeginInvoke(new Func<bool>(() => UserBusy(keys, false)), DispatcherPriority.Background);
+            var op = _window.Dispatcher.BeginInvoke(new Func<bool>(() => SubmissionCancelled(id, keys)), DispatcherPriority.Background);
             if (op.Wait(TimeSpan.FromMilliseconds(UiCheckTimeoutMs)) == DispatcherOperationStatus.Completed) return (bool)op.Result;
             op.Abort();
-            return false;
+            return true;
         }
 
         // 先让激活、焦点切换、输入法切换这些消息处理完，再确认弹窗是前台、输入框有键盘焦点。
@@ -700,77 +685,29 @@ namespace DoubleCtrl
             Log.Write("compose input ready=" + ready + " ms=" + (Environment.TickCount - start));
         }
 
-        // auto：停顿触发的同步。Enter、双击 Ctrl 等主动触发的不用等停顿，但仍不能打断拼写。
-        private async void SyncCompose(bool auto = false)
+        private async void SubmitCompose()
         {
-            _typingTimer.Stop();
             var target = _target;
-            if (target == null) return;
-            int keys = _monitor.KeyPresses;
-            if (UserBusy(keys, auto))
-            {
-                _typingTimer.Start();
-                return;
-            }
-            if (_syncing)
-            {
-                _syncPending = true;
-                return;
-            }
+            if (target == null || _writing) return;
             string text = _input.Text.Trim();
-            if (text == _synced) return;
+            if (text.Length == 0 || text == _synced) return;
 
             int id = ++_queryId;
-            _syncing = true;
+            int keys = _monitor.KeyPresses;
             try
             {
-                string translated = "";
-                if (text.Length > 0)
+                var result = await DictClient.QueryAsync(text, _settings.Le);
+                if (SubmissionCancelled(id, keys)) return;
+                string translated = result.BestTranslation();
+                if (translated == null)
                 {
-                    var result = await DictClient.QueryAsync(text, _settings.Le);
-                    translated = result.BestTranslation();
-                    if (target != _target) return;
-                    if (translated == null)
-                    {
-                        if (id == _queryId) ShowComposeError("没有找到译文。");
-                        return;
-                    }
-                }
-
-                // 查译文要几百毫秒，这期间用户可能已经接着打字了。
-                if (target != _target) return;
-                if (UserBusy(keys, false))
-                {
-                    Log.Write("compose deferred, user typing");
-                    _typingTimer.Start();
+                    ShowComposeError("没有找到译文。");
                     return;
                 }
 
-                _focusAway = target.NeedsFocus;
-                bool? written = false;
-                ExceptionDispatchInfo error = null;
-                try { written = await Task.Run(() => target.Write(translated, () => UserBusyOnUi(keys))); }
-                catch (Exception e) { error = ExceptionDispatchInfo.Capture(e); }
-                // 直接写入失败时会退回粘贴，所以写完再看一次 NeedsFocus。
-                bool restore = (_focusAway || target.NeedsFocus) && target == _target && _window.IsVisible && !_closing;
-                if (restore)
-                {
-                    TakeForeground();
-                    _window.Activate();
-                    _input.Focus();
-                }
-                _focusAway = false;
-                // 弹窗真正拿回前台和键盘焦点后再补发。补发早了按键会绕过输入法，拼音直接以字母上屏。
-                if (restore) await WaitForInputReady();
-                target.ResumeKeys();
-                if (error != null) error.Throw();
+                bool? written = await WriteCompose(target, translated, id, keys);
                 Log.Write("compose written=" + written + " len=" + translated.Length);
-                if (target != _target) return;
-                if (written == null)
-                {
-                    _typingTimer.Start();
-                    return;
-                }
+                if (target != _target || written == null) return;
                 if (written == false)
                 {
                     if (id == _queryId) ShowWriteFailure(translated);
@@ -782,19 +719,41 @@ namespace DoubleCtrl
             }
             catch (Exception e)
             {
-                _focusAway = false;
                 if (target != _target || id != _queryId) return;
                 Log.Write("compose failed: " + e);
                 ShowComposeError("翻译失败，请检查网络后重试。");
             }
+        }
+
+        private async Task<bool?> WriteCompose(InputTarget target, string translated, int id, int keys)
+        {
+            _writing = true;
+            try
+            {
+                _focusAway = target.NeedsFocus;
+                bool? written = false;
+                ExceptionDispatchInfo error = null;
+                try { written = await Task.Run(() => target.Write(translated, () => SubmissionCancelledOnUi(id, keys))); }
+                catch (Exception e) { error = ExceptionDispatchInfo.Capture(e); }
+                // 直接写入失败时会退回粘贴，所以写完再看一次 NeedsFocus。
+                bool restore = written != null && (_focusAway || target.NeedsFocus) && target == _target && _window.IsVisible && !_closing;
+                if (restore)
+                {
+                    TakeForeground();
+                    _window.Activate();
+                    _input.Focus();
+                }
+                _focusAway = false;
+                // 弹窗真正拿回前台和键盘焦点后再补发。补发早了按键会绕过输入法，拼音直接以字母上屏。
+                if (restore) await WaitForInputReady();
+                if (error != null) error.Throw();
+                return written;
+            }
             finally
             {
-                _syncing = false;
-                if (_syncPending)
-                {
-                    _syncPending = false;
-                    if (!_typingTimer.IsEnabled) SyncCompose();
-                }
+                _writing = false;
+                _focusAway = false;
+                target.ResumeKeys();
             }
         }
 
@@ -1110,7 +1069,8 @@ namespace DoubleCtrl
             if (_target != null)
             {
                 _synced = null;
-                SyncCompose();
+                _queryId++;
+                _details.Visibility = Visibility.Collapsed;
             }
             else if (_input.Text.Trim().Length > 0) QueryInput();
         }

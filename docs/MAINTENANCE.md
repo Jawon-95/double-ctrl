@@ -133,7 +133,7 @@ curl -s "https://dict.youdao.com/jsonapi_s?doctype=json&jsonversion=4" --data "q
   这是 VS Code 的内部字段，改名就会失效。用 `--debug` 看 `tier=clipboard` 的长度，
   再用剪贴板查看工具看 `Chromium Web Custom MIME Data Format` 的内容。
 - **JetBrains IDE**：没有选区时同样复制整行，但没有可靠的区分办法，属于已知限制。
-- **管理员权限窗口**：普通权限进程发不了按键，也读不了内容（UIPI）。这是系统限制，只能以管理员运行本程序。
+- **管理员权限窗口**：普通权限进程受 UIPI 限制。此时 `InputMonitor.Poll` 检测双击 Ctrl，提示用户选择是否以管理员身份重启。管理员模式默认关闭，开启后自启由 Run 键改用计划任务。
 
 ## 输入翻译
 
@@ -141,7 +141,7 @@ curl -s "https://dict.youdao.com/jsonapi_s?doctype=json&jsonversion=4" --data "q
 （`PopupController.ShowCompose`），否则还是普通的输入窗口。日志里看 `input target:` 那行。
 
 - **判定**：标准 Edit 看窗口样式（排除 `ES_PASSWORD`、`ES_READONLY`）；其他控件用 UIA 的焦点元素，
-  有 ValuePattern 看 `IsReadOnly`，没有就要求 `ControlType.Edit`。都拿不到时，有系统文本光标也算。
+  有 ValuePattern 看 `IsReadOnly`，没有就看 `ControlType.Edit` 或 TextPattern 选区的只读属性。都拿不到时，有系统文本光标也算。
   终端（`SelectionReader.IsConsole`）一律不算，粘贴进去的换行会直接执行命令。
 - **Chromium 的 UIA**：取词时为了性能跳过了 Chromium 的 UIA，这里没有跳过，因为只有它能拿到网页输入框的位置。
   只在没有选中文字时才请求一次。
@@ -164,18 +164,15 @@ curl -s "https://dict.youdao.com/jsonapi_s?doctype=json&jsonversion=4" --data "q
        弹窗拿回前台后由 `InputTarget.ResumeKeys` 按原顺序补发，否则打的字会落进原输入框，看起来光标在两个框之间跳。
        钩子超过 `MaxBlockMs` 自动放行，出意外也不会锁死键盘。
      - 剪贴板先保存再恢复，临时内容带 `CanIncludeInClipboardHistory=0`，不进 Win+V 历史。
-- **输入法拼写中不同步**：`PreviewTextInputStart/Update` 标记拼写状态，拼写中定时器到点也只是顺延，
-  否则拼音会被当成原文翻译，切走焦点还会打断候选框。
-  用户在打字时，`PopupController.UserBusy` 会推迟同步。
-  - **判断依据**：正在拼写；或者 `InputMonitor.KeyPresses` 在本次同步开始后有变化，这个计数用 Raw Input 记录全局真实按下次数，不计抬起。
-  - **停顿触发的同步**：`LastKeyTick` 还要至少 `ComposeDelayMs` 没有按键才算停下。
-  - **检查点**：同步会检查三次，分别在开始时、查完译文后（查词要几百毫秒），以及写入线程装好 `KeyBlocker` 后、切焦点之前。第三次用 `Dispatcher.BeginInvoke(Background)` 回到界面线程，确保弹窗队列里已有的按键和输入法消息先处理完。
-  - **推迟后的处理**：`Write` 返回 null，原输入框不动，重新开始计时。
+- **只按 Enter 提交**。`OnInputKeyDown` 是 `SubmitCompose` 的唯一入口。拼写中由输入法处理回车，Shift+Enter 换行。停顿、清空、切换语言、双击 Ctrl 和关闭弹窗都不提交。`_typingTimer` 只用于普通查词。
+  - 修改草稿、切换语言或隐藏弹窗会递增 `_queryId`，使等待中的译文失效。
+  - 查询返回后和粘贴切焦点前检查提交编号、输入法状态和 `InputMonitor.KeyPresses`。后者只计按下，松开回车不算新输入。
+  - 装好 `KeyBlocker` 后用 `Dispatcher.BeginInvoke(Background)` 等界面线程处理已有按键和输入法消息。已取消或检查超时就放弃粘贴，等待用户再次按 Enter。
 - **抢焦点期间不能隐藏**：粘贴时窗口会失去前台，`_focusAway` 让 `OnDeactivated` 跳过隐藏。
-- **位置**：`PlaceAtTarget` 选上下空间多的一侧（上方够 `ComposePreferredSpace` 就优先上方），只往远离原输入框的方向长高，
+- **位置**：`FindCaret` 依次尝试 MSAA、UIA 和系统光标。宽输入框优先跟随光标，取不到时跟随鼠标。`PlaceAtTarget` 在光标靠下且下方空间足够时优先放下方，否则上方够 `ComposePreferredSpace` 就优先上方。弹窗只往远离原输入框的方向长高，
   输入框最大高度只算这一侧的空间，超出出现滚动条。往下弹时标题栏区域也放在原输入框下面，悬停时不会盖住它。
   每次写入后 `RefreshTargetBounds` 重新取原输入框的位置，它长高了就跟着让开。
-- **译文怎么选**：`PickTranslation` 优先整句译文，单词取第一个结果词或第一条释义的第一项。
+- **译文怎么选**：`DictResult.BestTranslation` 优先整句译文，单词取第一个结果词或第一条释义的第一项。
 
 ## 剪贴板
 

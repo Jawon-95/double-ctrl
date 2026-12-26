@@ -287,7 +287,7 @@ namespace DoubleCtrl
         }
 
         // 用 text 替换上次写入的译文，text 为空就是删掉。在后台线程调用。
-        // 返回 null 表示用户又开始打字，这次没动原输入框，稍后再写。
+        // 返回 null 表示本次提交已取消，原输入框保持不变。
         public bool? Write(string text, Func<bool> userBusy)
         {
             if (_isEdit)
@@ -398,7 +398,7 @@ namespace DoubleCtrl
                 // 装好之前已经开始的拼写这里能发现。切走焦点会让输入法把拼音原样上屏，所以先不写。
                 if (userBusy != null && userBusy())
                 {
-                    Log.Write("input target: paste deferred, user typing");
+                    Log.Write("input target: paste cancelled");
                     return null;
                 }
                 _monitor.SuppressInjected(ForegroundTimeoutMs + FocusTimeoutMs + SelectAttempts * (SelectTimeoutMs + SelectStableMs) + VerifyTimeoutMs);
