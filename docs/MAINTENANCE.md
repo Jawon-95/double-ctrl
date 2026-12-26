@@ -165,6 +165,7 @@ curl -s "https://dict.youdao.com/jsonapi_s?doctype=json&jsonversion=4" --data "q
        钩子超过 `MaxBlockMs` 自动放行，出意外也不会锁死键盘。
      - 剪贴板先保存再恢复，临时内容带 `CanIncludeInClipboardHistory=0`，不进 Win+V 历史。
 - **只按 Enter 提交**。`OnInputKeyDown` 是 `SubmitCompose` 的唯一入口。拼写中由输入法处理回车，Shift+Enter 换行。停顿、清空、切换语言、双击 Ctrl 和关闭弹窗都不提交。`_typingTimer` 只用于普通查词。
+  - 已写入译文时，清空草稿再按 Enter 会跳过查询，用空字符串替换上次写入的译文。初次空回车或重复空回车不处理。
   - 修改草稿、切换语言或隐藏弹窗会递增 `_queryId`，使等待中的译文失效。
   - 查询返回后和粘贴切焦点前检查提交编号、输入法状态和 `InputMonitor.KeyPresses`。后者只计按下，松开回车不算新输入。
   - 装好 `KeyBlocker` 后用 `Dispatcher.BeginInvoke(Background)` 等界面线程处理已有按键和输入法消息。已取消或检查超时就放弃粘贴，等待用户再次按 Enter。

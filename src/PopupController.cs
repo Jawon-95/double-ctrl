@@ -690,19 +690,24 @@ namespace DoubleCtrl
             var target = _target;
             if (target == null || _writing) return;
             string text = _input.Text.Trim();
-            if (text.Length == 0 || text == _synced) return;
+            if (text == _synced) return;
 
             int id = ++_queryId;
             int keys = _monitor.KeyPresses;
             try
             {
-                var result = await DictClient.QueryAsync(text, _settings.Le);
-                if (SubmissionCancelled(id, keys)) return;
-                string translated = result.BestTranslation();
-                if (translated == null)
+                // 清空后按 Enter 直接撤回上次写入，无需请求翻译接口。
+                string translated = "";
+                if (text.Length > 0)
                 {
-                    ShowComposeError("没有找到译文。");
-                    return;
+                    var result = await DictClient.QueryAsync(text, _settings.Le);
+                    if (SubmissionCancelled(id, keys)) return;
+                    translated = result.BestTranslation();
+                    if (string.IsNullOrEmpty(translated))
+                    {
+                        ShowComposeError("没有找到译文。");
+                        return;
+                    }
                 }
 
                 bool? written = await WriteCompose(target, translated, id, keys);
@@ -710,7 +715,9 @@ namespace DoubleCtrl
                 if (target != _target || written == null) return;
                 if (written == false)
                 {
-                    if (id == _queryId) ShowWriteFailure(translated);
+                    if (id != _queryId) return;
+                    if (text.Length == 0) ShowComposeError("没能删除上次写入的译文，请检查原输入框。");
+                    else ShowWriteFailure(translated);
                     return;
                 }
                 _synced = text;
@@ -1068,7 +1075,8 @@ namespace DoubleCtrl
             if (!_window.IsVisible) return;
             if (_target != null)
             {
-                _synced = null;
+                // 只有已有译文才需要换语言后重新提交，空草稿仍然无需写回。
+                if (_synced != "") _synced = null;
                 _queryId++;
                 _details.Visibility = Visibility.Collapsed;
             }
