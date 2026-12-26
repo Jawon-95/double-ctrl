@@ -32,6 +32,7 @@ namespace DoubleCtrl
         private PopupController _popup;
         private NotifyIcon _tray;
         private int _capturing;
+        private bool _prompting;
         private Native.POINT _lastAnchor;
         private string _downloadedUpdate;
 
@@ -45,19 +46,29 @@ namespace DoubleCtrl
         {
             Log.Enabled = args.Contains("--debug");
             SelectionReader.ClipboardDisabled = args.Contains("--no-clipboard");
-            bool created;
             bool updated = args.Contains(Updater.UpdatedArgument);
-            using (var mutex = new Mutex(true, MutexName, out created))
+            bool elevated = args.Contains(Elevation.Argument);
+            // 选了管理员模式却以普通权限启动（比如手动双击）：换成管理员身份启动，用户拒绝就按普通权限继续。
+            if (!Elevation.IsSelf && !elevated && !args.Contains("--quit") && Settings.Load().RunAsAdmin
+                && Elevation.Start(string.Join(" ", args.Select(a => "\"" + a + "\""))))
+                return;
+
+            bool created;
+            Mutex mutex;
+            // 已有的实例以管理员身份运行时，普通权限打不开它的互斥量，也通知不到它。
+            try { mutex = new Mutex(true, MutexName, out created); }
+            catch (UnauthorizedAccessException) { return; }
+            using (mutex)
             {
-                // 自动更新后启动的新进程：旧进程正在退出，等它放开互斥量。
-                if (!created && updated) created = WaitForMutex(mutex);
+                // 自动更新或提权后启动的新进程：旧进程正在退出，等它放开互斥量。
+                if (!created && (updated || elevated)) created = WaitForMutex(mutex);
                 if (!created)
                 {
                     SignalRunningInstance(args);
                     return;
                 }
                 if (args.Contains("--quit")) return;
-                new App().Run(args.Contains(AutoStart.Argument), updated);
+                new App().Run(args.Contains(AutoStart.Argument), updated, elevated);
                 GC.KeepAlive(mutex);
             }
         }
@@ -76,7 +87,7 @@ namespace DoubleCtrl
                 signal.Set();
         }
 
-        private void Run(bool autostart, bool updated)
+        private void Run(bool autostart, bool updated, bool elevated)
         {
             // 常驻后台的工具不该因为一处界面异常就整个退出，记下来继续运行。
             _app.DispatcherUnhandledException += (sender, e) =>
@@ -86,6 +97,7 @@ namespace DoubleCtrl
             };
             AppDomain.CurrentDomain.UnhandledException += (sender, e) => Log.Crash(e.ExceptionObject);
 
+            AutoStart.Admin = _settings.RunAsAdmin;
             AutoStart.Refresh();
             Updater.CleanUp();
             SelectionReader.WarmUp();
@@ -99,6 +111,7 @@ namespace DoubleCtrl
 
             _popup = new PopupController(_settings, _monitor);
             _popup.ExitRequested += Exit;
+            _popup.RunAsAdminToggled += ToggleRunAsAdmin;
             CreateTray();
 
             _reader.LateSelection += text => OnUi(delegate { _popup.ShowSelection(Normalize(text), _lastAnchor); });
@@ -109,7 +122,8 @@ namespace DoubleCtrl
             WatchSignal(ShowEventName, delegate { _popup.ShowForInput(null); });
             WatchSignal(QuitEventName, Exit);
 
-            if (updated) _tray.ShowBalloonTip(4000, "Double Ctrl 已更新到 " + Updater.CurrentText, "选中文字后双击 Ctrl 即可翻译。", ToolTipIcon.Info);
+            if (elevated && Elevation.IsSelf) _tray.ShowBalloonTip(4000, "Double Ctrl 已以管理员身份运行", "现在可以翻译管理员权限的窗口了。", ToolTipIcon.Info);
+            else if (updated) _tray.ShowBalloonTip(4000, "Double Ctrl 已更新到 " + Updater.CurrentText, "选中文字后双击 Ctrl 即可翻译。", ToolTipIcon.Info);
             else if (autostart || _settings.StartHidden) ShowFirstRunBalloon();
             else OnUi(delegate { _popup.ShowForInput(null); });
             StartUpdateChecks();
@@ -205,6 +219,13 @@ namespace DoubleCtrl
                 return;
             }
 
+            if (Elevation.IsBlocked(foreground))
+            {
+                Log.Write("blocked: elevated foreground");
+                OnUi(PromptElevation);
+                return;
+            }
+
             int state;
             if (Native.SHQueryUserNotificationState(out state) == 0 && state == Native.QUNS_RUNNING_D3D_FULL_SCREEN)
             {
@@ -230,6 +251,59 @@ namespace DoubleCtrl
                 OnUi(delegate { _popup.ShowCompose(target); });
             }
             else OnUi(delegate { _popup.ShowForInput(anchor); });
+        }
+
+        // 管理员权限的窗口读不到也写不进，提示用户以管理员身份重启。
+        private void PromptElevation()
+        {
+            if (_prompting) return;
+            _prompting = true;
+            try
+            {
+                DialogResult result;
+                using (var owner = new Form { TopMost = true, ShowInTaskbar = false, FormBorderStyle = FormBorderStyle.None, StartPosition = FormStartPosition.Manual, Location = new System.Drawing.Point(-32000, -32000), Size = new System.Drawing.Size(1, 1) })
+                {
+                    owner.Show();
+                    result = System.Windows.Forms.MessageBox.Show(owner,
+                        "这个窗口以管理员身份运行，Double Ctrl 需要同样的权限才能翻译它。\n\n点击“确定”以管理员身份重启 Double Ctrl，之后都会以管理员身份运行（可在托盘菜单里关闭）。",
+                        "需要管理员权限", MessageBoxButtons.OKCancel, MessageBoxIcon.Information);
+                }
+                if (result == DialogResult.OK) SwitchToAdmin();
+            }
+            finally { _prompting = false; }
+        }
+
+        private void ToggleRunAsAdmin()
+        {
+            if (!_settings.RunAsAdmin)
+            {
+                SwitchToAdmin();
+                return;
+            }
+            // 关闭后本次仍是管理员身份，下次启动起恢复普通权限。
+            _settings.RunAsAdmin = false;
+            _settings.Save();
+            AutoStart.Admin = false;
+            AutoStart.Refresh();
+        }
+
+        private void SwitchToAdmin()
+        {
+            _settings.RunAsAdmin = true;
+            _settings.Save();
+            AutoStart.Admin = true;
+            if (Elevation.IsSelf)
+            {
+                AutoStart.Refresh();
+                return;
+            }
+            if (Elevation.Start(Elevation.Argument)) Exit();
+            else
+            {
+                _settings.RunAsAdmin = false;
+                _settings.Save();
+                AutoStart.Admin = false;
+            }
         }
 
         private static string Normalize(string text)

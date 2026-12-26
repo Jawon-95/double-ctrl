@@ -47,7 +47,7 @@ namespace DoubleCtrl
         private const double ComposePreferredSpace = 260; // 上方有这么多空间就优先放在原输入框上面
         private const double ComposeMinCardWidth = 320;
         private const double ComposeMaxCardWidth = 600;
-        private const double ComposeMouseOffset = 24; // 原输入框很宽时，卡片左边缘放在鼠标左侧这么远
+        private const double ComposeMouseOffset = 24; // 原输入框很宽时，卡片左边缘放在输入光标左侧这么远
         private const double DefaultWidth = 344;
         private const double DefaultInputMaxHeight = 92;
         private static readonly TimeSpan OpenDuration = TimeSpan.FromMilliseconds(200);
@@ -87,6 +87,7 @@ namespace DoubleCtrl
         private Action _languageChanged; // 标题栏和打开着的菜单里的语言控件都要刷新
 
         public event Action ExitRequested;
+        public event Action RunAsAdminToggled;
 
         public PopupController(Settings settings, InputMonitor monitor)
         {
@@ -634,14 +635,20 @@ namespace DoubleCtrl
             int top = Math.Max(work.Top, Math.Min(bounds.Top, work.Bottom));
             int bottom = Math.Max(work.Top, Math.Min(bounds.Bottom, work.Bottom));
             int above = top - work.Top, below = work.Bottom - bottom;
-            _growUp = above >= ComposePreferredSpace * scale || above >= below;
+            var caret = _target.Caret;
+            double preferred = ComposePreferredSpace * scale;
+            // 光标明显靠近输入框下沿（多行输入框里打到了后面几行）且下方放得下，就放下方，离光标更近。
+            bool caretNearBottom = caret.HasValue && bounds.Bottom - caret.Value.Bottom < caret.Value.Top - bounds.Top;
+            if (caretNearBottom && below >= preferred) _growUp = false;
+            else _growUp = above >= preferred || above >= below;
 
-            // 原输入框比卡片宽时，卡片跟着弹出时的鼠标走，但不超出原输入框的左右边界。
+            // 原输入框比卡片宽时，卡片跟着输入光标走（取不到光标才用鼠标），但不超出原输入框的左右边界。
             double scaleX = VisualTreeHelper.GetDpi(_window).DpiScaleX;
             int card = (int)((_window.Width - 2 * ShadowMargin) * scaleX);
+            int follow = caret.HasValue ? caret.Value.Left : _composeMouseX;
             int x = bounds.Left;
             if (bounds.Right - bounds.Left > card)
-                x = Math.Max(bounds.Left, Math.Min(_composeMouseX - (int)(ComposeMouseOffset * scaleX), bounds.Right - card));
+                x = Math.Max(bounds.Left, Math.Min(follow - (int)(ComposeMouseOffset * scaleX), bounds.Right - card));
             x = Math.Max(work.Left, Math.Min(x, work.Right));
             _anchor = new Native.POINT { X = x, Y = _growUp ? top : bottom };
             double space = (_growUp ? above : below) / scale;
@@ -970,7 +977,7 @@ namespace DoubleCtrl
                 if (le == DictClient.Chinese || le == DictClient.Auto) le = DictClient.TargetOf(_settings.Le);
                 if (le == DictClient.Chinese) le = "en";
             }
-            Process.Start("https://dict.youdao.com/result?word=" + Uri.EscapeDataString(query) + "&lang=" + le);
+            Elevation.OpenUrl("https://dict.youdao.com/result?word=" + Uri.EscapeDataString(query) + "&lang=" + le);
         }
 
         // 源语言 ⌄ ⇄ 目标语言 ⌄。parent 为空时放在标题栏，下拉菜单是顶层菜单；否则放在菜单里，下拉菜单是子菜单。
@@ -1137,6 +1144,11 @@ namespace DoubleCtrl
                 _settings.Save();
             });
             menu.AddSwitch("开机自启", AutoStart.IsEnabled, delegate { AutoStart.Set(!AutoStart.IsEnabled); });
+            menu.AddSwitch("以管理员身份运行", _settings.RunAsAdmin, delegate
+            {
+                var handler = RunAsAdminToggled;
+                if (handler != null) handler();
+            });
             menu.AddSegments("主题", ThemeOptions, _settings.Theme, mode =>
             {
                 _settings.Theme = mode;

@@ -57,6 +57,10 @@ namespace DoubleCtrl
         // 屏幕上的位置，物理像素。写入后输入框可能长高，由窗口重新读取并更新。
         public Native.RECT Bounds { get; set; }
 
+        // 弹出时输入光标在屏幕上的位置，物理像素。取不到时为 null。
+        public Native.RECT? Caret { get; private set; }
+        private Native.RECT? _uiaCaret;
+
         // 粘贴写入时要把焦点暂时交还给目标窗口。
         public bool NeedsFocus
         {
@@ -74,24 +78,124 @@ namespace DoubleCtrl
             if (SelectionReader.IsConsole(SelectionReader.ProcessName(pid), SelectionReader.ClassOf(foreground))) return null;
 
             var target = new InputTarget(foreground, focus, monitor);
-            if (SelectionReader.IsEditClass(SelectionReader.ClassOf(focus)))
-                return target.InitEdit() ? target : null;
-            if (target.InitUia(pid)) return target;
+            bool found = SelectionReader.IsEditClass(SelectionReader.ClassOf(focus)) ? target.InitEdit() : target.InitUia(pid);
+            if (found)
+            {
+                target.FindCaret(info);
+                return target;
+            }
+            if (SelectionReader.IsEditClass(SelectionReader.ClassOf(focus))) return null;
 
             // 拿不到控件信息时，有文本光标也算在输入，只是不知道输入框多大，按光标所在的行处理。
             if (info.hwndCaret != IntPtr.Zero)
             {
                 target = new InputTarget(foreground, focus, monitor); // UIA 超时的话，上一个对象之后还可能被改写
-                var topLeft = new Native.POINT { X = info.rcCaret.Left, Y = info.rcCaret.Top };
-                var bottom = new Native.POINT { X = info.rcCaret.Left, Y = info.rcCaret.Bottom };
-                if (Native.ClientToScreen(info.hwndCaret, ref topLeft) && Native.ClientToScreen(info.hwndCaret, ref bottom))
+                var caret = SystemCaret(info);
+                if (caret.HasValue)
                 {
-                    target.Bounds = new Native.RECT { Left = topLeft.X, Top = topLeft.Y, Right = topLeft.X + 1, Bottom = bottom.Y };
+                    target.Bounds = caret.Value;
+                    target.Caret = caret;
                     Log.Write("input target: caret");
                     return target;
                 }
             }
             return null;
+        }
+
+        // 光标位置按可信程度依次取：
+        //   1. MSAA 的系统光标对象：Win32 控件和 Chromium（网页、地址栏、Electron）都准
+        //   2. UIA 选区：WPF 等不放系统光标的程序。Chromium 地址栏的空选区总报在最左边，所以取光标前一个字符的右边缘
+        //   3. GetGUIThreadInfo 的系统光标
+        // 不在输入框范围内的（比如 QQ 的 UIA 选区报在输入框外面）都不用。
+        private void FindCaret(Native.GUITHREADINFO info)
+        {
+            if (TrySetCaret(MsaaCaret(_focus), "msaa")) return;
+            if (TrySetCaret(_uiaCaret, "uia")) return;
+            TrySetCaret(SystemCaret(info), "system");
+        }
+
+        private bool TrySetCaret(Native.RECT? caret, string source)
+        {
+            if (!caret.HasValue) return false;
+            const int slack = 4;
+            var c = caret.Value;
+            var b = Bounds;
+            if (c.Bottom <= c.Top || c.Left < b.Left - slack || c.Left > b.Right + slack || c.Top > b.Bottom + slack || c.Bottom < b.Top - slack)
+            {
+                Log.Write("caret " + source + " rejected " + c.Left + "," + c.Top + "," + c.Bottom);
+                return false;
+            }
+            Caret = c;
+            Log.Write("caret " + source + " " + c.Left + "," + c.Top + "," + c.Bottom);
+            return true;
+        }
+
+        private static Native.RECT? SystemCaret(Native.GUITHREADINFO info)
+        {
+            if (info.hwndCaret == IntPtr.Zero) return null;
+            var topLeft = new Native.POINT { X = info.rcCaret.Left, Y = info.rcCaret.Top };
+            var bottom = new Native.POINT { X = info.rcCaret.Left, Y = info.rcCaret.Bottom };
+            if (!Native.ClientToScreen(info.hwndCaret, ref topLeft) || !Native.ClientToScreen(info.hwndCaret, ref bottom)) return null;
+            return new Native.RECT { Left = topLeft.X, Top = topLeft.Y, Right = topLeft.X + 1, Bottom = bottom.Y };
+        }
+
+        private static Native.RECT? MsaaCaret(IntPtr window)
+        {
+            var task = Task.Run(() =>
+            {
+                var iid = typeof(Accessibility.IAccessible).GUID;
+                object obj;
+                if (Native.AccessibleObjectFromWindow(window, Native.OBJID_CARET, ref iid, out obj) != 0 || obj == null) return (Native.RECT?)null;
+                int x, y, w, h;
+                ((Accessibility.IAccessible)obj).accLocation(out x, out y, out w, out h, 0);
+                if (h <= 0) return null;
+                return new Native.RECT { Left = x, Top = y, Right = x + Math.Max(w, 1), Bottom = y + h };
+            });
+            try { return task.Wait(UiaTimeoutMs) ? task.Result : null; }
+            catch (AggregateException e)
+            {
+                Log.Write("msaa caret: " + e.InnerException.Message);
+                return null;
+            }
+        }
+
+        // UIA 选区（没选中时就是光标）的位置。优先取光标前一个字符的右边缘，在开头时取后一个字符的左边缘。
+        private static Native.RECT? ReadUiaCaret(AutomationElement element)
+        {
+            try
+            {
+                object pattern;
+                if (!element.TryGetCurrentPattern(TextPattern.Pattern, out pattern)) return null;
+                var selection = ((TextPattern)pattern).GetSelection();
+                if (selection.Length == 0) return null;
+                var range = selection[0].Clone();
+                range.MoveEndpointByRange(TextPatternRangeEndpoint.Start, range, TextPatternRangeEndpoint.End); // 选中了文字时取末尾
+                var probe = range.Clone();
+                bool before = probe.MoveEndpointByUnit(TextPatternRangeEndpoint.Start, TextUnit.Character, -1) != 0;
+                if (!before) probe.MoveEndpointByUnit(TextPatternRangeEndpoint.End, TextUnit.Character, 1);
+                var rects = probe.GetBoundingRectangles();
+                if (rects.Length == 0) rects = range.GetBoundingRectangles();
+                if (rects.Length == 0) return null;
+                var r = ToRect(before ? rects[rects.Length - 1] : rects[0]);
+                int x = before ? r.Right : r.Left;
+                return new Native.RECT { Left = x, Top = r.Top, Right = x + 1, Bottom = r.Bottom };
+            }
+            catch (Exception e)
+            {
+                Log.Write("uia caret: " + e.Message);
+                return null;
+            }
+        }
+
+        // 没有 ValuePattern 的富文本编辑区（QQ 等的 ProseMirror，UIA 里是 Group），看光标处的文字是不是只读。
+        private static bool IsEditableText(AutomationElement element)
+        {
+            object pattern;
+            if (!element.TryGetCurrentPattern(TextPattern.Pattern, out pattern)) return false;
+            var selection = ((TextPattern)pattern).GetSelection();
+            if (selection.Length == 0) return false;
+            var readOnly = selection[0].GetAttributeValue(TextPattern.IsReadOnlyAttribute);
+            return readOnly is bool && !(bool)readOnly;
         }
 
         private bool InitEdit()
@@ -122,13 +226,14 @@ namespace DoubleCtrl
 
                 object pattern;
                 var value = element.TryGetCurrentPattern(ValuePattern.Pattern, out pattern) ? (ValuePattern)pattern : null;
-                // 没有 ValuePattern 的编辑区（比如网页里的 contenteditable）按控件类型判断。
-                bool editable = value != null ? !value.Current.IsReadOnly : current.ControlType == ControlType.Edit;
+                // 没有 ValuePattern 的编辑区（比如网页里的 contenteditable）按控件类型和文字的只读属性判断。
+                bool editable = value != null ? !value.Current.IsReadOnly : current.ControlType == ControlType.Edit || IsEditableText(element);
                 var rect = current.BoundingRectangle;
                 if (!editable || rect.IsEmpty || rect.Width < 1) return false;
 
                 _element = element;
                 Bounds = ToRect(rect);
+                _uiaCaret = ReadUiaCaret(element);
                 if (value != null && NativeFrameworks.Contains(current.FrameworkId))
                 {
                     _value = value;

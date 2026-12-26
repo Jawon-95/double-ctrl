@@ -276,6 +276,23 @@ namespace DoubleCtrl
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
         public static extern bool QueryFullProcessImageName(IntPtr process, uint flags, StringBuilder name, ref uint size);
 
+        public const uint TOKEN_QUERY = 0x0008;
+        public const int TokenElevation = 20;
+        public const int ERROR_ACCESS_DENIED = 5;
+        public const uint WM_TIMER = 0x0113;
+        public const uint OBJID_CARET = 0xFFFFFFF8;
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        public static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+        [DllImport("advapi32.dll", SetLastError = true)]
+        public static extern bool GetTokenInformation(IntPtr token, int infoClass, out int info, int length, out int returned);
+        [DllImport("kernel32.dll", SetLastError = true, EntryPoint = "OpenProcess")]
+        public static extern IntPtr OpenProcessChecked(uint access, bool inherit, uint pid);
+        [DllImport("user32.dll")]
+        public static extern UIntPtr SetTimer(IntPtr hWnd, UIntPtr id, uint ms, IntPtr func);
+        [DllImport("oleacc.dll")]
+        public static extern int AccessibleObjectFromWindow(IntPtr hWnd, uint id, ref Guid iid, [MarshalAs(UnmanagedType.Interface)] out object obj);
+
         [DllImport("shell32.dll")]
         public static extern int SHQueryUserNotificationState(out int state);
 

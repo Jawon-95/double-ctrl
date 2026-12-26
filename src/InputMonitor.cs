@@ -14,6 +14,9 @@ namespace DoubleCtrl
         private const ushort MouseDownMask = 0x0001 | 0x0004 | 0x0010 | 0x0040 | 0x0100;
         private const ushort KeyBreak = 0x01;
         private const ushort KeyE1 = 0x04;
+        private const uint PollMs = 15;
+        private const int VkLControl = 0xA2;
+        private const int VkRControl = 0xA3;
 
         public event Action DoubleCtrl;
         public event Action MouseDown;
@@ -25,6 +28,8 @@ namespace DoubleCtrl
         private int _suppressUntil;
         private int _userActivity;
         private int _keyPresses, _lastKeyTick = Environment.TickCount - 60000;
+        private IntPtr _pollForeground;
+        private bool _polling, _polledCtrl, _polledOther;
 
         // 每次用户按键或点击鼠标都会变化，用来判断等待期间用户有没有自己操作。
         public int UserActivity
@@ -71,6 +76,8 @@ namespace DoubleCtrl
             };
             if (!Native.RegisterRawInputDevices(devices, 2, (uint)Marshal.SizeOf(typeof(Native.RAWINPUTDEVICE))))
                 throw new Win32Exception();
+            // 管理员权限的窗口在前台时收不到 Raw Input，改为轮询按键状态，至少能发现双击 Ctrl 并提示提权。
+            if (!Elevation.IsSelf) Native.SetTimer(hwnd, new UIntPtr(1), PollMs, IntPtr.Zero);
 
             Native.MSG msg;
             while (Native.GetMessage(out msg, IntPtr.Zero, 0, 0) > 0)
@@ -81,6 +88,8 @@ namespace DoubleCtrl
         {
             if (msg == Native.WM_INPUT)
                 ReadRawInput(lParam);
+            else if (msg == Native.WM_TIMER)
+                Poll();
             return Native.DefWindowProc(hwnd, msg, wParam, lParam);
         }
 
@@ -126,6 +135,7 @@ namespace DoubleCtrl
             // Pause 键会带一个伪造的 Ctrl（E1 前缀），不算真实按键。
             if (vkey == Native.VK_CONTROL && (flags & KeyE1) == 0)
             {
+                if (_polling) return; // 轮询在判断，避免同一次按键算两遍
                 if (up) OnCtrlUp(); else OnCtrlDown();
                 return;
             }
@@ -165,6 +175,40 @@ namespace DoubleCtrl
                 var handler = DoubleCtrl;
                 if (handler != null) handler();
             }
+        }
+
+        private void Poll()
+        {
+            var foreground = Native.GetForegroundWindow();
+            if (foreground != _pollForeground)
+            {
+                _pollForeground = foreground;
+                bool polling = Elevation.IsBlocked(foreground);
+                if (polling != _polling)
+                {
+                    _polling = polling;
+                    _ctrlDown = _polledCtrl = _polledOther = false;
+                    Reset();
+                    Log.Write("elevated foreground=" + polling);
+                }
+            }
+            if (!_polling) return;
+
+            // 按着其他键（Ctrl+C 之类的组合键）或鼠标时不算单独敲 Ctrl。
+            bool other = false;
+            for (int vk = 1; vk < 0xFF && !other; vk++)
+            {
+                if (vk == Native.VK_CONTROL || vk == VkLControl || vk == VkRControl) continue;
+                other = (Native.GetAsyncKeyState(vk) & 0x8000) != 0;
+            }
+            if (other && !_polledOther) Reset();
+            _polledOther = other;
+            bool ctrl = (Native.GetAsyncKeyState(Native.VK_CONTROL) & 0x8000) != 0;
+            if (ctrl == _polledCtrl) return;
+            _polledCtrl = ctrl;
+            if (ctrl) OnCtrlDown();
+            else OnCtrlUp();
+            if (other) Reset();
         }
 
         private void OnMouseDown()

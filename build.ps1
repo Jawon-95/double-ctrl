@@ -11,7 +11,8 @@ $references = @(
     "$wpf\PresentationCore.dll", "$wpf\PresentationFramework.dll", "$wpf\WindowsBase.dll",
     "$wpf\UIAutomationClient.dll", "$wpf\UIAutomationTypes.dll",
     "$framework\System.Xaml.dll", "$framework\System.Net.Http.dll", "$framework\System.Web.Extensions.dll",
-    "$framework\System.Windows.Forms.dll", "$framework\System.Drawing.dll"
+    "$framework\System.Windows.Forms.dll", "$framework\System.Drawing.dll",
+    "$framework\Accessibility.dll"
 ) | ForEach-Object { "/reference:$_" }
 
 $sources = Get-ChildItem (Join-Path $root 'src') -Filter *.cs | ForEach-Object { $_.FullName }
